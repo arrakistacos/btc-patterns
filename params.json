@@ -1,9 +1,9 @@
 {
- "generated": "2026-11-28T17:36:44.716Z",
+ "generated": "2026-11-29T02:09:29.431Z",
  "window": {
   "mode": "end60",
-  "volBars": 48,
-  "volScale": 0.85,
+  "volBars": 12,
+  "volScale": 1,
   "beta": 0,
   "gamma": -0.3,
   "velBars": 12
