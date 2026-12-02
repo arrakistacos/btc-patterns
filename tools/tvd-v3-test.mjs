@@ -18,7 +18,9 @@
 //               checked against the logged gap on the windows that have both, and the whole test is also run with
 //               the candle gap everywhere. Windows with no gap are left out of every variant.
 //   fill        the next reading (≤ 2 s later) has that side's ask ≤ trigger ask + 1¢, at that next ask (as the
-//               forward tracker does); real IOC orders behave differently (see the Dec 1 audit).
+//               forward tracker does). Real IOC orders behave differently: on Nov 26–Dec 1 this model "filled" 14
+//               winners of 17 while the real orders won 10 of 16 (Dec 1 audit). So a second return is given: every
+//               trigger filled at the ask it saw, which matches the real results far better.
 //   fee         0.0695 × p × (1 − p) per share (what Polymarket US bills on API fills).
 //   split       the fixes came from the live bets of Nov 26–Dec 1, so that period is the discovery (in-sample) set and
 //               Nov 9–25 is the independent (out-of-sample) set. Nothing is fitted: each fix is on or off.
@@ -127,10 +129,10 @@ const results = VARIANTS.map(([name, fx]) => ({ name, fx, trig: W.map(({ w, gap 
 const pct = (x) => (x == null || !isFinite(x) ? '—' : (x * 100).toFixed(1) + '%');
 function wilson(k, n) { if (!n) return [null, null]; const z = 1.96, p = k / n, d = 1 + z * z / n, c = p + z * z / (2 * n), h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [(c - h) / d, (c + h) / d]; }
 const cost = (p) => p + FEE * p * (1 - p);
-function boot(F, B = 4000) {   // 95% bootstrap range of return per $1 (resampling bets)
+function boot(F, B = 4000, at = (t) => t.px) {   // 95% bootstrap range of return per $1 (resampling bets)
   if (F.length < 5) return [null, null];
   let seed = 12345; const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
-  const v = F.map((t) => (t.won ? 1 / cost(t.px) - 1 : -1)), out = [];
+  const v = F.map((t) => (t.won ? 1 / cost(at(t)) - 1 : -1)), out = [];
   for (let b = 0; b < B; b++) { let s = 0; for (let i = 0; i < v.length; i++) s += v[Math.floor(rnd() * v.length)]; out.push(s / v.length); }
   out.sort((a, b) => a - b); return [out[Math.floor(B * 0.025)], out[Math.floor(B * 0.975)]];
 }
@@ -139,11 +141,12 @@ function stats(T) {
   return { n: T.length, up: T.filter((t) => t.side === 'UP').length, f: F.length, fill: T.length ? F.length / T.length : null,
     winAll: T.length ? T.filter((t) => t.won).length / T.length : null, w, win: F.length ? w / F.length : null, lo, hi,
     be: F.length ? F.reduce((a, t) => a + cost(t.px), 0) / F.length : null,
-    ret: F.length ? F.reduce((a, t) => a + (t.won ? 1 / cost(t.px) - 1 : -1), 0) / F.length : null, rl, rh };
+    ret: F.length ? F.reduce((a, t) => a + (t.won ? 1 / cost(t.px) - 1 : -1), 0) / F.length : null, rl, rh,
+    retAll: T.length ? T.reduce((a, t) => a + (t.won ? 1 / cost(t.ask) - 1 : -1), 0) / T.length : null, ra: boot(T, 4000, (t) => t.ask) };
 }
 const sgn = (x) => (x == null ? '—' : (x >= 0 ? '+' : '−') + Math.abs(x * 100).toFixed(1) + '%');
-const HEAD = '| Variant | Triggers (Up/Down) | +1¢ fill rate | Won, all triggers | Won when filled (95% range) | Break-even | Return per $1 (95% range) |\n|---|---|---|---|---|---|---|';
-const line = (name, T) => { const s = stats(T); return `| ${name} | ${s.n} (${s.up}/${s.n - s.up}) | ${pct(s.fill)} | ${pct(s.winAll)} | ${s.f ? `${s.w}/${s.f} = ${pct(s.win)} (${pct(s.lo)}–${pct(s.hi)})` : '—'} | ${pct(s.be)} | ${sgn(s.ret)}${s.rl != null ? ` (${sgn(s.rl)} to ${sgn(s.rh)})` : ''} |`; };
+const HEAD = '| Variant | Triggers (Up/Down) | +1¢ fill rate | Won, all triggers | Won when filled (95% range) | Break-even (filled) | Return per $1, simulated fills (95% range) | Return per $1, every trigger at its ask (95% range) |\n|---|---|---|---|---|---|---|---|';
+const line = (name, T) => { const s = stats(T); return `| ${name} | ${s.n} (${s.up}/${s.n - s.up}) | ${pct(s.fill)} | ${pct(s.winAll)} | ${s.f ? `${s.w}/${s.f} = ${pct(s.win)} (${pct(s.lo)}–${pct(s.hi)})` : '—'} | ${pct(s.be)} | ${sgn(s.ret)}${s.rl != null ? ` (${sgn(s.rl)} to ${sgn(s.rh)})` : ''} | ${sgn(s.retAll)}${s.ra[0] != null ? ` (${sgn(s.ra[0])} to ${sgn(s.ra[1])})` : ''} |`; };
 const isIn = (t) => t.day >= SPLIT, days = [...new Set(usable.map((x) => ctDay(x.w.Ws)))].sort();
 const out = [];
 out.push(`# TV Divergence v3 candidates: offline backtest\n\nRecordings ${days[0]} to ${days.at(-1)} (CT). ${usable.length} windows with an outcome; ${W.length} have a start gap (source: ${SRC === 'candle' ? 'Coinbase candles everywhere' : 'the bot log where it has one, else Coinbase candles'}), and every variant runs on those ${W.length}. Fee ${FEE} × p(1−p). Out-of-sample: before ${SPLIT}. In-sample (where the fixes came from): ${SPLIT} on.\n`);
