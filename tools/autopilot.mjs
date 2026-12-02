@@ -470,8 +470,8 @@ export function createAutopilot(o) {
     };
     const r = await api('POST', '/v1/orders', body);
     const orderId = r.id || null;
-    // Execution prices are YES prices; convert to the price of the side we bought
-    const ours = (px) => (Math.abs(px - limit) <= Math.abs(1 - px - limit) ? px : 1 - px);
+    // Execution prices are YES prices; convert to the price of the side we bought (Down = 1 − YES)
+    const ours = (px) => (up ? px : r4(1 - px));
     for (const ex of r.executions || []) {
       if (/FILL/.test(ex.type || '') && ex.lastShares) {
         const sh = +ex.lastShares, px = ours(+ex.lastPx.value); filled += sh; notional += sh * px;
@@ -807,7 +807,7 @@ export function createAutopilot(o) {
   //   Estimate   every 10 minutes: how many seconds US price changes trail .com changes (best cross-correlation)
   //   Test       when the US price for a side is 3¢+ cheaper than .com says it's worth, paper-buy $10 there (once a
   //              window), re-checking the US price first the way a real order would, and score it on the US result.
-  const LAGT = { every: o.lagEvery != null ? o.lagEvery : 900, gap: 0.03, minLeft: 20, maxLeft: 270, maxPx: 0.90, minPx: 0.10, maxComSpread: 0.03, stake: 10, keepDays: 14 };
+  const LAGT = { every: o.lagEvery != null ? o.lagEvery : 900, gap: 0.03, minLeft: 20, maxLeft: 270, maxPx: 0.90, minPx: 0.10, maxComSpread: 0.03, stake: 10, keepDays: o.lagKeepDays || 365 };   // a year of recordings (~4 MB a day); 14 days lost Nov 14–16
   const LAG_DIR = join(dir, 'lag');
   S.lagt = S.lagt || { since: Date.now(), stats: zeroStats(), byGap: {}, trades: [], est: null };
   const gapBucket = (g) => (g < 0.05 ? '3-5' : g < 0.08 ? '5-8' : '8+');
@@ -829,7 +829,7 @@ export function createAutopilot(o) {
       mkdirSync(LAG_DIR, { recursive: true });
       for (const [d, ls] of Object.entries(byDay)) appendFileSync(join(LAG_DIR, `lag-${d}.jsonl`), ls.join('\n') + '\n');
       const today = dayOf(Date.now());
-      if (lagPruned !== today) {           // keep two weeks
+      if (lagPruned !== today) {           // keep LAGT.keepDays (a year by default)
         lagPruned = today;
         const cut = dayOf(Date.now() - LAGT.keepDays * 86400000);
         for (const f of readdirSync(LAG_DIR)) { const m = /^lag-(\d{4}-\d\d-\d\d)\.jsonl$/.exec(f); if (m && m[1] < cut) unlinkSync(join(LAG_DIR, f)); }
@@ -892,8 +892,11 @@ export function createAutopilot(o) {
     ws.onclose = dead; ws.onerror = dead;   // a refused connection may only report an error
   }
   const usLive = (slug) => US.up && US.slug === slug && US.bid != null && US.ask != null;
+  let balBusy = false;
   let lagPollAt = 0, lagPollEvery = o.lagPollEvery != null ? o.lagPollEvery : 2000;
-  // x: { Ws, e, btc, com: () => ({ bid, ask }) }  (.com Up token's best bid/ask, read when the US answer arrives)
+  // x: { Ws, e, btc, spotAge (s), K, gap (Coinbase − BRTI start gap, $), com: () => ({ bid, ask }) }
+  //   (com = the .com Up token's best bid/ask, read when the US answer arrives)
+  // Recording row: [ts, Ws, e, btc, comBid, comAsk, usBid, usAsk, latency ms, src s|p, Coinbase spot age ms, US quote age ms]
   async function observeLag(x) {
     const now = Date.now();
     // stays out of the way: never while a real order is going in, and backs off if Polymarket US says slow down
@@ -902,20 +905,25 @@ export function createAutopilot(o) {
     try {
       const mkt = await marketFor(x.Ws);
       usStream(mkt.slug);
-      let b, t0, t1, src;
-      if (usLive(mkt.slug)) { b = { bid: US.bid, ask: US.ask }; t0 = t1 = Date.now(); src = 's'; }
+      let b, t0, t1, src, bAt;   // bAt: when this US quote was current (stream: its last message; poll: the answer)
+      if (usLive(mkt.slug)) { b = { bid: US.bid, ask: US.ask }; t0 = t1 = Date.now(); src = 's'; bAt = US.at; }
       else {
         if (now < lagPauseUntil || now - lagPollAt < Math.max(lagPollEvery, lagEvery)) return;
-        lagPollAt = now; t0 = Date.now(); b = await bbo(mkt.slug); t1 = Date.now(); src = 'p';
+        lagPollAt = now; t0 = Date.now(); b = await bbo(mkt.slug); t1 = Date.now(); src = 'p'; bAt = t1;
+      }
+      if (S.tvdLive === true && S.mode === 'live' && KEY && !balBusy && (!S.liveBal || Date.now() - S.liveBal.at > 60000)) {
+        balBusy = true; refreshLive().catch(() => {}).finally(() => { balBusy = false; });   // keep a fresh balance for TV Divergence sizing
       }
       lagLast = now;
       const com = x.com(); if (!com || com.bid == null || com.ask == null || b.bid == null || b.ask == null || b.bid > b.ask) return;
       const ts = Math.round((t0 + t1) / 2), e = Math.round(x.e + (ts - now) / 1000);
-      lagLines.push([dayOf(ts), JSON.stringify([ts, x.Ws, e, r2(x.btc), com.bid, com.ask, b.bid, b.ask, t1 - t0, src])]);
+      const bookAge = Math.max(0, Date.now() - bAt), spotAge = x.spotAge != null ? Math.round(x.spotAge * 1000) : null;   // ms
+      lagLines.push([dayOf(ts), JSON.stringify([ts, x.Ws, e, r2(x.btc), com.bid, com.ask, b.bid, b.ask, t1 - t0, src, spotAge, bookAge])]);
       lagFlush();
       const comMid = (com.bid + com.ask) / 2, usMid = (b.bid + b.ask) / 2;
       await observeTeeter(x.Ws, e, b, mkt).catch((err) => log('teeter-totter:', err.message.slice(0, 120)));
-      await observeTvd(x.Ws, e, x.btc, x.K, b, mkt, x.spotAge).catch((err) => log('tv divergence:', err.message.slice(0, 120)));
+      try { observeTvd3(x.Ws, e, x.btc, x.K, x.gap, b, mkt, x.spotAge, bookAge); } catch (err) { log('tv divergence v3:', err.message.slice(0, 120)); }
+      await observeTvd(x.Ws, e, x.btc, x.K, b, mkt, x.spotAge, bookAge).catch((err) => log('tv divergence:', err.message.slice(0, 120)));
       lagRing.push([ts, x.Ws, comMid, usMid]);
       while (lagRing.length && lagRing[0][0] < ts - 2 * 3600000) lagRing.shift();
       if (now - lagEstAt > 10 * 60000 && lagRing.length > 300) { lagEstAt = now; lagEstimate(); }
@@ -1039,10 +1047,11 @@ export function createAutopilot(o) {
   // signal-bot's candle guard): no trigger unless the latest trade is under 3 s old and the price has changed in the
   // last 10 s, and the ask must be at least 50¢ (Polymarket far under 50¢ while spot is $35+ past the line has so far
   // only meant broken data). Triggers from before v2 that saw a frozen price are marked bad and left out of the counts.
-  const TVD = { minLeft: 30, maxLeft: 150, B: 35, hold: 3, cap: 0.70, floor: 0.50, look: 60, maxAge: 3, flatSec: 10 };
+  // Dec 1: no trigger on a Polymarket US quote more than 2 s old (the stream can go quiet without closing).
+  const TVD = { minLeft: 30, maxLeft: 150, B: 35, hold: 3, cap: 0.70, floor: 0.50, look: 60, maxAge: 3, flatSec: 10, maxBookMs: 2000 };
   S.tvd = S.tvd || { since: Date.now(), trades: [] };
   const tvdW = new Map();
-  async function observeTvd(Ws, e, spot, K, b, mkt, spotAge) {
+  async function observeTvd(Ws, e, spot, K, b, mkt, spotAge, bookAge) {
     if (S.tvdOn === false || K == null || !(spot > 0)) return;
     let st = tvdW.get(Ws);
     if (!st) { st = { hist: [], hold: 0, side: 0, holdStartE: null, done: false, rec: null, px: null, pxE: e }; tvdW.set(Ws, st); for (const k of tvdW.keys()) if (k < Ws - 900) tvdW.delete(k); }
@@ -1071,17 +1080,61 @@ export function createAutopilot(o) {
     if (!st.hist.some((h) => h.e < st.holdStartE && st.holdStartE - h.e <= TVD.look && (side > 0 ? h.d < 0 : h.d > 0))) return;
     const up = side > 0, ask = up ? b.ask : r4(1 - b.bid);
     if (!(ask <= TVD.cap + 1e-9) || ask <= 0.02) return;
-    if (ask < TVD.floor - 1e-9 || (spotAge != null && spotAge > TVD.maxAge) || e - st.pxE >= TVD.flatSec) {
-      if (!st.guardNoted) { st.guardNoted = true; log(`TV divergence: guard held back a trigger (${ask < TVD.floor - 1e-9 ? `ask ${cents(ask)} under ${cents(TVD.floor)}` : spotAge > TVD.maxAge ? `spot ${Math.round(spotAge)} s old` : `spot unchanged ${e - st.pxE} s`})`); }
+    const bookOld = bookAge != null && bookAge > TVD.maxBookMs;
+    if (ask < TVD.floor - 1e-9 || (spotAge != null && spotAge > TVD.maxAge) || e - st.pxE >= TVD.flatSec || bookOld) {
+      if (!st.guardNoted) { st.guardNoted = true; log(`TV divergence: guard held back a trigger (${ask < TVD.floor - 1e-9 ? `ask ${cents(ask)} under ${cents(TVD.floor)}` : spotAge > TVD.maxAge ? `spot ${Math.round(spotAge)} s old` : bookOld ? `Polymarket US price ${(bookAge / 1000).toFixed(1)} s old` : `spot unchanged ${e - st.pxE} s`})`); }
       return;
     }
     st.done = true;
-    const rec = { v: 2, Ws, ts: Date.now(), e, left: Math.round(T), side: up ? 'UP' : 'DOWN', K: r2(K), spot: r2(spot), dist: r2(Math.abs(d)), ask: r4(ask), mid0: r4(up ? midUp : 1 - midUp), feeK: mkt.feeK, slug: mkt.slug, result: null };
+    const rec = { v: 2, Ws, ts: Date.now(), e, left: Math.round(T), side: up ? 'UP' : 'DOWN', K: r2(K), spot: r2(spot), dist: r2(Math.abs(d)), ask: r4(ask), mid0: r4(up ? midUp : 1 - midUp), feeK: mkt.feeK, slug: mkt.slug, result: null,
+      spotAge: spotAge != null ? Math.round(spotAge * 1000) : null, bookAge: bookAge != null ? Math.round(bookAge) : null };
     st.rec = rec; S.tvd.trades.push(rec);
     if (S.tvd.trades.length > 1000) S.tvd.trades.splice(0, S.tvd.trades.length - 1000);
     await tvdReal(rec, mkt, up, ask);
     log(`TV divergence ${rec.real ? 'REAL' : '(practice)'}: ${rec.side} at ${cents(ask)}, spot $${rec.dist.toFixed(0)} ${up ? 'above' : 'below'} the price to beat, ${rec.left}s left`
       + (rec.real ? ` · ${rec.realStatus}${rec.realPx != null ? ` ${r2(rec.realQty)} @ ${cents(rec.realPx)} = ${money(rec.realCost)}` : ''}${rec.msg ? ' - ' + rec.msg : ''}` : rec.realSkip && S.tvdLive ? ` (real skipped: ${rec.realSkip})` : ''));
+    save(); publishSoon();
+  }
+  // ---------- TV Divergence v3: shadow log only (Dec 1). Never places an order.
+  // The live rule with the three changes the Dec 1 backtest liked best together (tools/tvd-v3-test.mjs): d measured in
+  // BRTI terms (spot − K − the window's Coinbase−BRTI start gap), the trigger only on the reading the 3-reading hold
+  // completes, and only if |d| is not shrinking on that reading. Same guards as v2 (ask 50–70¢, fresh spot and US
+  // quote). Records the same simulated fills and the settlement, so it builds an independent forward sample beside v2.
+  S.tvd3 = S.tvd3 || { since: Date.now(), trades: [] };
+  const tvd3W = new Map();
+  function observeTvd3(Ws, e, spot, K, gap, b, mkt, spotAge, bookAge) {
+    if (K == null || gap == null || !(spot > 0)) return;
+    let st = tvd3W.get(Ws);
+    if (!st) { st = { hist: [], hold: 0, side: 0, holdStartE: null, done: false, rec: null, px: null, pxE: e, prevAbs: null }; tvd3W.set(Ws, st); for (const k of tvd3W.keys()) if (k < Ws - 900) tvd3W.delete(k); }
+    if (spot !== st.px) { st.px = spot; st.pxE = e; }
+    const r = st.rec;
+    if (r && r.fillAsk === undefined) {
+      const a = r.side === 'UP' ? b.ask : r4(1 - b.bid);
+      if (e - r.e <= 2) Object.assign(r, { fillAsk: r4(a), fill0: a <= r.ask + 1e-9 ? 1 : 0, fill1: a <= r.ask + 0.01 + 1e-9 ? 1 : 0 });
+      else Object.assign(r, { fillAsk: null, fill0: 0, fill1: 0 });
+      save();
+    }
+    const d = spot - K - gap, T = W - e, lastAbs = st.prevAbs;
+    st.prevAbs = Math.abs(d);
+    st.hist.push({ e, d }); while (st.hist.length && st.hist[0].e < e - 90) st.hist.shift();
+    if (st.done) return;
+    if (T > TVD.maxLeft) { st.hold = 0; st.side = 0; return; }
+    const side = d >= TVD.B ? 1 : d <= -TVD.B ? -1 : 0;
+    if (side && side === st.side) st.hold++; else { st.hold = side ? 1 : 0; st.side = side; st.holdStartE = e; }
+    if (T < TVD.minLeft || !side || st.hold !== TVD.hold) return;                           // only as the hold completes
+    if (!st.hist.some((h) => h.e < st.holdStartE && st.holdStartE - h.e <= TVD.look && (side > 0 ? h.d < 0 : h.d > 0))) return;
+    if (lastAbs != null && Math.abs(d) < lastAbs - 1e-9) return;                            // not while it pulls back
+    const up = side > 0, ask = up ? b.ask : r4(1 - b.bid);
+    if (!(ask <= TVD.cap + 1e-9) || ask <= 0.02 || ask < TVD.floor - 1e-9) return;
+    if ((spotAge != null && spotAge > TVD.maxAge) || e - st.pxE >= TVD.flatSec || (bookAge != null && bookAge > TVD.maxBookMs)) return;
+    st.done = true;
+    const midUp = (b.bid + b.ask) / 2;
+    const rec = { v: 3, Ws, ts: Date.now(), e, left: Math.round(T), side: up ? 'UP' : 'DOWN', K: r2(K), gap: r2(gap), spot: r2(spot), dist: r2(Math.abs(d)), rawD: r2(spot - K),
+      ask: r4(ask), mid0: r4(up ? midUp : 1 - midUp), slug: mkt.slug, result: null,
+      spotAge: spotAge != null ? Math.round(spotAge * 1000) : null, bookAge: bookAge != null ? Math.round(bookAge) : null };
+    st.rec = rec; S.tvd3.trades.push(rec);
+    if (S.tvd3.trades.length > 1000) S.tvd3.trades.splice(0, S.tvd3.trades.length - 1000);
+    log(`TV divergence v3 (shadow): ${rec.side} at ${cents(ask)}, $${rec.dist.toFixed(0)} past the price to beat in BRTI terms (Coinbase ${rec.rawD >= 0 ? '+' : '-'}$${Math.abs(rec.rawD).toFixed(0)}, gap ${gap >= 0 ? '+' : '-'}$${Math.abs(gap).toFixed(2)}), ${rec.left}s left`);
     save(); publishSoon();
   }
   // Real money on a TV Divergence trigger (Nov 26 execution test): one IOC limit order at min(ask + 1 tick, 71¢),
@@ -1100,7 +1153,11 @@ export function createAutopilot(o) {
     try {
       const tick = mkt.tick > 0 ? mkt.tick : 0.01, feeAt = (p) => mkt.feeK * p * (1 - p);
       const limit = r4(Math.floor(Math.min(ask + tick, S.tvdMaxPx || 0.71) / tick + 1e-6) * tick);
-      const bal = (await refreshLive()).buyingPower;
+      // size from the balance the recorder keeps fresh (≤ ~1 min old) so the order goes out without a round trip
+      // first; only when there is none that fresh does it wait for one
+      const fresh = S.liveBal && Date.now() - S.liveBal.at < 120000 ? S.liveBal : null;
+      const bal = fresh ? fresh.buyingPower : (await refreshLive()).buyingPower;
+      rec.balSrc = fresh ? 'cached' : 'fetched';
       const step = mkt.minQty > 0 ? mkt.minQty : 0.01;
       const qty = r2(Math.floor(bal * S.tvdPct / 100 / (limit + feeAt(limit)) / step + 1e-9) * step);
       if (bal < MIN_BALANCE) { rec.realSkip = 'out of money'; outOfMoney(bal); return; }
@@ -1150,7 +1207,7 @@ export function createAutopilot(o) {
   }
   async function settleTvd() {
     const now = Date.now() / 1000;
-    for (const t of S.tvd.trades) {
+    for (const t of [...S.tvd.trades, ...S.tvd3.trades]) {
       if (t.result != null || now < t.Ws + W + 15) continue;
       let s = null;
       try { const j = await gw(`/v1/markets/${t.slug}/settlement`); if (j.settlement != null) s = +j.settlement; } catch { /* not yet */ }
@@ -1169,6 +1226,17 @@ export function createAutopilot(o) {
     return [T.length, done.length, done.filter((t) => t.result).length, leg('fill0'), leg('fill1'),
       [ck.length, up.length, up.filter((t) => t.result).length, dn.filter((t) => t.result).length], S.tvd.since, done.filter((t) => t.fill1 === 0 && t.result).length,
       S.tvd.trades.length - T.length];   // last: triggers left out as bad data
+  }
+  // v3 shadow vs v2 over the same period (since v3 began): [since (ms), [v3: triggers, settled, won, % per $1 at the
+  //  ask seen, filled at +1¢, won], [v2 the same], v3 triggers in a window where v2 also triggered, same side]
+  const FEE_API = 0.0695;   // what Polymarket US bills API fills (Nov 27 onward)
+  function tvd3Summary() {
+    const since = S.tvd3.since, part = (T) => { const d = T.filter((t) => t.result != null), f = d.filter((t) => t.fill1 === 1);
+      const ret = d.reduce((a, t) => a + (t.result ? 1 / (t.ask + FEE_API * t.ask * (1 - t.ask)) - 1 : -1), 0);
+      return [T.length, d.length, d.filter((t) => t.result).length, d.length ? Math.round(ret / d.length * 1000) / 10 : null, f.length, f.filter((t) => t.result).length]; };
+    const v3 = S.tvd3.trades, v2 = S.tvd.trades.filter((t) => t.ts >= since && !t.bad), byWs = new Map(v2.map((t) => [t.Ws, t]));
+    const both = v3.filter((t) => byWs.has(t.Ws));
+    return [since, part(v3), part(v2), both.length, both.filter((t) => byWs.get(t.Ws).side === t.side).length];
   }
   async function settleTeeter() {
     const now = Date.now() / 1000;
@@ -1291,7 +1359,7 @@ export function createAutopilot(o) {
     const snap = {
       v: 1, ts: Date.now(), ver: AUTOPILOT_VERSION, since: STARTED, why: botWhy, note: lastNote, keys: !!KEY,
       msgs: o.budget && isFinite(o.budget.left()) ? Math.floor(o.budget.left()) : null,   // ntfy messages left (free ntfy.sh)
-      ap: { enabled: S.enabled, mode: S.mode, mainOn: S.mainOn !== false, mainTally: S.mainTally ? [S.mainTally.n, S.mainTally.w, S.mainTally.pnl, S.mainTally.cost] : null, mainGuardN: S.mainGuardN, mainGuardPct: S.mainGuardPct, mainMaxLosses: S.mainMaxLosses, mainLossToday: S.mainLoss && S.mainLoss.d === dayOf(Date.now()) ? S.mainLoss.n : 0, betPct: S.betPct, dailyStopPct: S.dailyStopPct, lossStreak: S.lossStreak, cooldownMin: S.cooldownMin, goal: S.goal, teeter: [S.teeterOn !== false, S.teeterLive !== false, S.teeterPct, S.teeterAt, S.teeterFlips, S.teeterMaxLosses, S.teeterFresh !== false, S.teeterMaxPx, S.teeterTrigMax], teeterSum: teeterSummary(), tvd: tvdSummary(), tvdLive: [S.tvdLive === true, S.tvdPct, S.tvdMaxLosses, S.tvdGuardN, S.tvdGuardPct, S.tvdMaxPx], tvdLiveSum: tvdLiveSummary(), missed: { reg: missedSummary(null), teeter: missedSummary('teeter'), tvd: missedSummary('tvd') }, lateLive: S.lateLive, lateBet: S.lateBet, lateBetPct: S.lateBetPct, lateFavOnly: S.lateFavOnly, lateMinReal: S.lateMinReal, lateMinEdge: S.lateMinEdge, lateGapFix: S.lateGapFix !== false, lateHours: S.lateHours, lateAntic: S.lateAntic, lateMaxLosses: S.lateMaxLosses, anticBlockReset: S.anticBlockReset !== false, anticStart: S.anticStart, anticStep: S.anticStep, anticFloor: S.anticFloor, streak: S.streak[S.mode] || 0, notifyFills: S.notifyFills, notifyResults: S.notifyResults, minModel: minModel(o.defMinModel), minMarket: minMarket(o.defMinMarket), target: target(o.defTarget), halted: S.halted },
+      ap: { enabled: S.enabled, mode: S.mode, mainOn: S.mainOn !== false, mainTally: S.mainTally ? [S.mainTally.n, S.mainTally.w, S.mainTally.pnl, S.mainTally.cost] : null, mainGuardN: S.mainGuardN, mainGuardPct: S.mainGuardPct, mainMaxLosses: S.mainMaxLosses, mainLossToday: S.mainLoss && S.mainLoss.d === dayOf(Date.now()) ? S.mainLoss.n : 0, betPct: S.betPct, dailyStopPct: S.dailyStopPct, lossStreak: S.lossStreak, cooldownMin: S.cooldownMin, goal: S.goal, teeter: [S.teeterOn !== false, S.teeterLive !== false, S.teeterPct, S.teeterAt, S.teeterFlips, S.teeterMaxLosses, S.teeterFresh !== false, S.teeterMaxPx, S.teeterTrigMax], teeterSum: teeterSummary(), tvd: tvdSummary(), tvd3: tvd3Summary(), tvdLive: [S.tvdLive === true, S.tvdPct, S.tvdMaxLosses, S.tvdGuardN, S.tvdGuardPct, S.tvdMaxPx], tvdLiveSum: tvdLiveSummary(), missed: { reg: missedSummary(null), teeter: missedSummary('teeter'), tvd: missedSummary('tvd') }, lateLive: S.lateLive, lateBet: S.lateBet, lateBetPct: S.lateBetPct, lateFavOnly: S.lateFavOnly, lateMinReal: S.lateMinReal, lateMinEdge: S.lateMinEdge, lateGapFix: S.lateGapFix !== false, lateHours: S.lateHours, lateAntic: S.lateAntic, lateMaxLosses: S.lateMaxLosses, anticBlockReset: S.anticBlockReset !== false, anticStart: S.anticStart, anticStep: S.anticStep, anticFloor: S.anticFloor, streak: S.streak[S.mode] || 0, notifyFills: S.notifyFills, notifyResults: S.notifyResults, minModel: minModel(o.defMinModel), minMarket: minMarket(o.defMinMarket), target: target(o.defTarget), halted: S.halted },
       bal: { live: S.liveBal, practice: S.practice }, stats: S.stats, days, acks: acks.slice(-5),
       trades: S.trades.slice(-12).map(tr),
       late: { since: S.late.since, antic: anticView(), blockLosses: blockLosses(), capHit: capHit() ? 1 : 0, stats: S.late.stats, real: S.late.real || null, byPat: S.late.byPat || null, byFav: S.late.byFav || null, byBlock: lateByBlock(), trades: S.late.trades.slice(-6).map((t) => [t.ts, t.Ws, t.side, t.status, t.px || 0, t.quoted, Math.round(t.q * 100), t.result, t.pnl, t.left, t.msg || '', t.real ? 1 : 0, t.pat === 'against' ? (t.patSkip ? 2 : 1) : t.pat === 'with' ? 3 : 0, t.realSkip === 'underdog' ? 1 : t.realSkip === 'conf' ? 2 : t.realSkip === 'hours' ? 3 : t.realSkip === 'maxloss' ? 4 : t.realSkip === 'price' ? 5 : 0, t.fav != null ? t.fav : (t.quoted >= 0.5 ? 1 : 0), t.gap != null ? Math.round(t.gap) : null]) },
@@ -1489,6 +1557,7 @@ export function createAutopilot(o) {
         const upd = { betPct: num(a.betPct, 1, 100), dailyStopPct: num(a.dailyStopPct, 0, 100), lossStreak: num(a.lossStreak, 0, 10), cooldownMin: num(a.cooldownMin, 5, 1440), goal: num(a.goal, 0, 1e7), lateBet: num(a.lateBet, 1, 1000), lateBetPct: num(a.lateBetPct, 0, 100), lateMinReal: num(a.lateMinReal, 50, 99), anticStart: num(a.anticStart, 1, 50), anticStep: num(a.anticStep, 0, 50), anticFloor: num(a.anticFloor, 1, 50), lateMaxLosses: num(a.lateMaxLosses, 0, 20), mainGuardN: num(a.mainGuardN, 0, 1000), mainMaxLosses: num(a.mainMaxLosses, 0, 100), teeterPct: num(a.teeterPct, 0.5, 25), teeterAt: num(a.teeterAt, 60, 97), teeterFlips: num(a.teeterFlips, 1, 10), teeterMaxLosses: num(a.teeterMaxLosses, 0, 50), teeterMaxPx: num(a.teeterMaxPx, 60, 98), teeterTrigMax: num(a.teeterTrigMax, 60, 98), tvdPct: num(a.tvdPct, 0.5, 10), tvdMaxLosses: num(a.tvdMaxLosses, 0, 50), tvdGuardN: num(a.tvdGuardN, 0, 1000), tvdGuardPct: num(a.tvdGuardPct, -100, 100), mainGuardPct: num(a.mainGuardPct, -100, 100), lateMinEdge: a.lateMinEdge === null ? null : num(a.lateMinEdge, -10, 30), minModel: a.minModel === null ? null : num(a.minModel, 50, 99), minMarket: a.minMarket === null ? null : num(a.minMarket, 50, 99) };
         for (const [k, v] of Object.entries(upd)) if (v !== undefined && k in a) S[k] = v;
         if (a.mainOn === true && S.mainOn === false) S.mainTally = null;   // switched back on: the safety switch counts afresh
+        if (a.tvdLive === true && S.tvdLive !== true) S.tvdTally = null;  // same for TV Divergence real money
         for (const k of ['notifyFills', 'notifyResults', 'lateFavOnly', 'mainOn', 'lateAntic', 'anticBlockReset', 'lateGapFix', 'teeterOn', 'teeterLive', 'teeterFresh', 'tvdLive']) if (typeof a[k] === 'boolean') S[k] = a[k];
         if (a.tvdLive === true && !S.tvd.liveSince) S.tvd.liveSince = Date.now();   // the live tally starts the first time it goes on
         if (Array.isArray(a.lateHours) && a.lateHours.length === 3 && a.lateHours.every((x) => typeof x === 'boolean')) S.lateHours = a.lateHours.slice();
