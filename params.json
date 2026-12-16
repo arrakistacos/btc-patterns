@@ -1,8 +1,8 @@
 {
- "generated": "2026-12-15T06:44:20.111Z",
+ "generated": "2026-12-16T04:23:12.253Z",
  "window": {
   "mode": "end60",
-  "volBars": 12,
+  "volBars": 24,
   "volScale": 1,
   "beta": 0,
   "gamma": -0.15,
@@ -13,7 +13,7 @@
   "volBars": 12,
   "volScale": 1,
   "beta": 0,
-  "gamma": 0,
+  "gamma": -0.15,
   "velBars": 3
  },
  "outcomes": "polymarket.us",
