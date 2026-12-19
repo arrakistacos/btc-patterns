@@ -1,21 +1,21 @@
 {
- "generated": "2026-12-18T16:03:54.838Z",
+ "generated": "2026-12-19T00:34:59.461Z",
  "window": {
   "mode": "end60",
-  "volBars": 6,
-  "volScale": 1,
-  "beta": 0,
-  "gamma": 0.3,
-  "velBars": 1
- },
- "marketMatch": {
-  "mode": "spot",
-  "volBars": 6,
+  "volBars": 12,
   "volScale": 0.85,
   "beta": 0,
   "gamma": 0.15,
   "velBars": 1
  },
- "outcomes": "polymarket.com",
- "note": "Tuned on resolved 5m BTC markets. window = best vs outcomes; marketMatch = closest to Polymarket odds."
+ "marketMatch": {
+  "mode": "end60",
+  "volBars": 12,
+  "volScale": 0.85,
+  "beta": 0,
+  "gamma": 0,
+  "velBars": 3
+ },
+ "outcomes": "polymarket.us",
+ "note": "Tuned on resolved 5m BTC markets (Polymarket US official start price and results). window = best vs outcomes; marketMatch = closest to Polymarket odds."
 }
