@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-30T01:54:36.939Z",
+ "generated": "2026-12-30T17:04:19.957Z",
  "window": {
   "mode": "end60",
   "volBars": 48,
@@ -14,7 +14,7 @@
   "volScale": 0.85,
   "beta": 0,
   "gamma": -0.15,
-  "velBars": 3
+  "velBars": 12
  },
  "outcomes": "polymarket.us",
  "note": "Tuned on resolved 5m BTC markets (Polymarket US official start price and results). window = best vs outcomes; marketMatch = closest to Polymarket odds."
