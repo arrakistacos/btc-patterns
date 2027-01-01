@@ -1,12 +1,12 @@
 {
- "generated": "2026-12-31T17:16:52.319Z",
+ "generated": "2027-01-01T01:56:36.251Z",
  "window": {
   "mode": "end60",
   "volBars": 24,
   "volScale": 0.85,
   "beta": 0,
   "gamma": -0.15,
-  "velBars": 6
+  "velBars": 12
  },
  "marketMatch": {
   "mode": "end60",
