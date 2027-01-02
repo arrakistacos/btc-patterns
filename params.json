@@ -1,19 +1,19 @@
 {
- "generated": "2027-01-01T17:30:23.358Z",
+ "generated": "2027-01-02T02:00:36.789Z",
  "window": {
   "mode": "end60",
-  "volBars": 6,
-  "volScale": 0.85,
+  "volBars": 3,
+  "volScale": 1,
   "beta": 0,
-  "gamma": -0.15,
-  "velBars": 12
+  "gamma": 0,
+  "velBars": 3
  },
  "marketMatch": {
   "mode": "end60",
-  "volBars": 12,
-  "volScale": 0.85,
+  "volBars": 6,
+  "volScale": 1,
   "beta": 0,
-  "gamma": -0.15,
+  "gamma": 0,
   "velBars": 3
  },
  "outcomes": "polymarket.us",
